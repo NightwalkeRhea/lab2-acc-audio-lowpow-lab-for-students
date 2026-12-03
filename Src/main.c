@@ -75,6 +75,10 @@ volatile uint8_t isr_flags = 0;
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
 const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
 const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set period with the button
+const uint8_t COMMAND_LED_PWM[] = "ledpwm";
+const uint8_t COMMAND_LED_MAN[] = "ledman";
+const uint8_t COMMAND_LED_ON[] = "ledon";
+const uint8_t COMMAND_LED_OFF[] = "ledoff";
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
@@ -86,6 +90,8 @@ const uint8_t pwm_duties[] = {25, 50, 75};
 uint8_t pwm_speed = 1;
 uint8_t pwm_duty = 1;
 uint8_t pwm_led_on = 1;
+uint8_t pwm_enabled = 1; // 0 selects manual LED control.
+uint32_t button_last_edge_ms = 0;
 uint32_t pwm_period = 10000;
 uint8_t pwm_manual_waiting = 0;
 uint8_t button_measuring = 0;
@@ -247,6 +253,7 @@ void SystemClock_Config(void)
 
 void init_pwm(void)
 {
+  pwm_enabled = 1;
   HAL_TIM_Base_Stop_IT(&htim10);
   isr_flags &= ~ISR_FLAG_TIM10;
   HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
@@ -274,6 +281,9 @@ void HAL_GPIO_EXTI_Callback(uint16_t pin)
 
 void handle_timer10(void)
 {
+  if (!pwm_enabled)
+    return;
+
   uint32_t period = pwm_period;
   uint32_t on_time = period * pwm_duties[pwm_duty] / 100;
 
@@ -293,7 +303,20 @@ void handle_timer10(void)
 void handle_button(void)
 {
   if (!pwm_manual_waiting)
+  {
+    if (!pwm_enabled)
+    {
+      uint32_t now = HAL_GetTick();
+      // Ignore repeated edges from button bounce.
+      if (now - button_last_edge_ms >= 50)
+      {
+        button_last_edge_ms = now;
+        if (HAL_GPIO_ReadPin(USER_BUTTON_GPIO_Port, USER_BUTTON_Pin) == GPIO_PIN_SET)
+          HAL_GPIO_TogglePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin);
+      }
+    }
     return;
+  }
 
   if (HAL_GPIO_ReadPin(USER_BUTTON_GPIO_Port, USER_BUTTON_Pin) == GPIO_PIN_SET)
   {
@@ -321,7 +344,8 @@ void handle_button(void)
 
     pwm_period = button_hold_ticks;
     pwm_manual_waiting = 0;
-    init_pwm();
+    if (pwm_enabled)
+      init_pwm();
   }
 }
 
@@ -397,6 +421,36 @@ void handle_new_line()
     HAL_TIM_Base_Stop(&htim2);
     button_measuring = 0;
     pwm_manual_waiting = 1; // Use the next button hold.
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_LED_MAN, sizeof(COMMAND_LED_MAN)) == 0)
+  {
+    pwm_enabled = 0;
+    HAL_TIM_Base_Stop_IT(&htim10);
+    isr_flags &= ~ISR_FLAG_TIM10;
+    HAL_TIM_Base_Stop(&htim2);
+    pwm_manual_waiting = 0;
+    button_measuring = 0;
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_LED_PWM, sizeof(COMMAND_LED_PWM)) == 0)
+  {
+    HAL_TIM_Base_Stop(&htim2);
+    pwm_manual_waiting = 0;
+    button_measuring = 0;
+    init_pwm();
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_LED_ON, sizeof(COMMAND_LED_ON)) == 0)
+  {
+    if (!pwm_enabled)
+      HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_LED_OFF, sizeof(COMMAND_LED_OFF)) == 0)
+  {
+    if (!pwm_enabled)
+      HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
