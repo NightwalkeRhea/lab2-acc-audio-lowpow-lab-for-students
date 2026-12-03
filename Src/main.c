@@ -22,6 +22,7 @@
 #include "i2c.h"
 #include "i2s.h"
 #include "spi.h"
+#include "tim.h"
 #include "usb_device.h"
 #include "gpio.h"
 
@@ -63,7 +64,8 @@
 /* USER CODE BEGIN PV */
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
 const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed
-const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 10 Period elapsed
+const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 period elapsed
+const uint8_t ISR_FLAG_BUTTON = 0x08; // Button edge
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
@@ -72,6 +74,7 @@ volatile uint8_t isr_flags = 0;
 // Commands that we will receive from the PC
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
 const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
+const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set period with the button
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
@@ -83,6 +86,11 @@ const uint8_t pwm_duties[] = {25, 50, 75};
 uint8_t pwm_speed = 1;
 uint8_t pwm_duty = 1;
 uint8_t pwm_led_on = 1;
+uint32_t pwm_period = 10000;
+uint8_t pwm_manual_waiting = 0;
+uint8_t button_measuring = 0;
+uint32_t button_hold_ticks = 0;
+uint32_t button_hold_ms = 0;
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
@@ -97,6 +105,7 @@ void SystemClock_Config(void);
 void handle_new_line();
 void init_pwm(void);
 void handle_timer10(void);
+void handle_button(void);
 
 // Commands
 void go_to_stop();
@@ -145,6 +154,9 @@ int main(void)
   MX_I2S3_Init();
   MX_SPI1_Init();
   MX_USB_DEVICE_Init();
+  MX_TIM2_Init();
+  MX_TIM10_Init();
+  MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
   init_pwm();
 
@@ -165,6 +177,12 @@ int main(void)
     {
       isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
+    }
+
+    if (isr_flags & ISR_FLAG_BUTTON)
+    {
+      isr_flags &= ~ISR_FLAG_BUTTON;
+      handle_button();
     }
 
     // Handle a complete USB command.
@@ -229,38 +247,37 @@ void SystemClock_Config(void)
 
 void init_pwm(void)
 {
-  BSP_LED_Init(LED4); // Green LED.
-  BSP_LED_On(LED4);
+  HAL_TIM_Base_Stop_IT(&htim10);
+  isr_flags &= ~ISR_FLAG_TIM10;
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
+  pwm_led_on = 1;
 
-  __HAL_RCC_TIM10_CLK_ENABLE();
-  // TIM10 runs at 168 MHz. Count at 10 kHz.
-  TIM10->PSC = 16800 - 1;
-  TIM10->ARR = pwm_periods[pwm_speed] * pwm_duties[pwm_duty] / 100 - 1;
-  TIM10->EGR = TIM_EGR_UG; // Load the prescaler.
-  TIM10->SR = 0;
-  TIM10->DIER = TIM_DIER_UIE;
-  // Stop at each edge; the main loop starts the next interval.
-  TIM10->CR1 = TIM_CR1_OPM;
-  HAL_NVIC_SetPriority(TIM1_UP_TIM10_IRQn, 1, 0);
-  HAL_NVIC_EnableIRQ(TIM1_UP_TIM10_IRQn);
-  TIM10->CR1 |= TIM_CR1_CEN;
+  // CubeMX configures the clock and prescaler.
+  TIM10->ARR = pwm_period * pwm_duties[pwm_duty] / 100 - 1;
+  TIM10->CNT = 0;
+  TIM10->CR1 |= TIM_CR1_OPM; // Stop at each edge.
+  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
+  HAL_TIM_Base_Start_IT(&htim10);
 }
 
-void TIM1_UP_TIM10_IRQHandler(void)
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-  if (TIM10->SR & TIM_SR_UIF)
-  {
-    TIM10->SR = 0;
+  if (htim->Instance == TIM10)
     isr_flags |= ISR_FLAG_TIM10;
-  }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t pin)
+{
+  if (pin == USER_BUTTON_Pin)
+    isr_flags |= ISR_FLAG_BUTTON;
 }
 
 void handle_timer10(void)
 {
-  uint32_t period = pwm_periods[pwm_speed];
+  uint32_t period = pwm_period;
   uint32_t on_time = period * pwm_duties[pwm_duty] / 100;
 
-  BSP_LED_Toggle(LED4);
+  HAL_GPIO_TogglePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin);
   pwm_led_on = !pwm_led_on;
 
   // Select the duration of the new LED state.
@@ -271,6 +288,41 @@ void handle_timer10(void)
 
   TIM10->CNT = 0;
   TIM10->CR1 |= TIM_CR1_CEN;
+}
+
+void handle_button(void)
+{
+  if (!pwm_manual_waiting)
+    return;
+
+  if (HAL_GPIO_ReadPin(USER_BUTTON_GPIO_Port, USER_BUTTON_Pin) == GPIO_PIN_SET)
+  {
+    if (!button_measuring)
+    {
+      TIM2->CNT = 0; // Start measuring the hold.
+      HAL_TIM_Base_Start(&htim2);
+      button_measuring = 1;
+    }
+  }
+  else if (button_measuring)
+  {
+    HAL_TIM_Base_Stop(&htim2);
+    button_hold_ticks = TIM2->CNT;
+    button_hold_ms = button_hold_ticks / 10;
+    button_measuring = 0;
+
+    // Keep every ON/OFF interval within TIM10's range.
+    if (button_hold_ticks < 4 || button_hold_ticks > 65535)
+    {
+      static const char message[] = "Hold the button for up to 6.55 seconds\r\n";
+      CDC_Transmit_FS((uint8_t *)message, sizeof(message) - 1);
+      return;
+    }
+
+    pwm_period = button_hold_ticks;
+    pwm_manual_waiting = 0;
+    init_pwm();
+  }
 }
 
 // All of this is used to manage commands from serial interface
@@ -330,6 +382,7 @@ void handle_new_line()
     pwm_speed++;
     if (pwm_speed == 3)
       pwm_speed = 0;
+    pwm_period = pwm_periods[pwm_speed];
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_CHANGE_DUT, sizeof(COMMAND_CHANGE_DUT)) == 0)
@@ -337,6 +390,13 @@ void handle_new_line()
     pwm_duty++;
     if (pwm_duty == 3)
       pwm_duty = 0;
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_PWM_MAN, sizeof(COMMAND_PWM_MAN)) == 0)
+  {
+    HAL_TIM_Base_Stop(&htim2);
+    button_measuring = 0;
+    pwm_manual_waiting = 1; // Use the next button hold.
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
