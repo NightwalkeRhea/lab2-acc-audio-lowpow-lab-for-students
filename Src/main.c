@@ -71,10 +71,18 @@ volatile uint8_t isr_flags = 0;
 
 // Commands that we will receive from the PC
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
+const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
+
+// PWM periods in 0.1 ms ticks: slow, medium, fast.
+const uint32_t pwm_periods[] = {20000, 10000, 5000};
+const uint8_t pwm_duties[] = {25, 50, 75};
+uint8_t pwm_speed = 1;
+uint8_t pwm_duty = 1;
+uint8_t pwm_led_on = 1;
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
@@ -87,6 +95,8 @@ void SystemClock_Config(void);
 
 // Interrupt handlers
 void handle_new_line();
+void init_pwm(void);
+void handle_timer10(void);
 
 // Commands
 void go_to_stop();
@@ -136,7 +146,7 @@ int main(void)
   MX_SPI1_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-
+  init_pwm();
 
   /* USER CODE END 2 */
 
@@ -151,7 +161,13 @@ int main(void)
       HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON,PWR_SLEEPENTRY_WFI);
     }
 
-    // This is needed for the UART transmission
+    if (isr_flags & ISR_FLAG_TIM10)
+    {
+      isr_flags &= ~ISR_FLAG_TIM10;
+      handle_timer10();
+    }
+
+    // Handle a complete USB command.
     if (isr_flags & ISR_FLAG_RX)
     {
       isr_flags &= ~ISR_FLAG_RX;
@@ -211,6 +227,52 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 
+void init_pwm(void)
+{
+  BSP_LED_Init(LED4); // Green LED.
+  BSP_LED_On(LED4);
+
+  __HAL_RCC_TIM10_CLK_ENABLE();
+  // TIM10 runs at 168 MHz. Count at 10 kHz.
+  TIM10->PSC = 16800 - 1;
+  TIM10->ARR = pwm_periods[pwm_speed] * pwm_duties[pwm_duty] / 100 - 1;
+  TIM10->EGR = TIM_EGR_UG; // Load the prescaler.
+  TIM10->SR = 0;
+  TIM10->DIER = TIM_DIER_UIE;
+  // Stop at each edge; the main loop starts the next interval.
+  TIM10->CR1 = TIM_CR1_OPM;
+  HAL_NVIC_SetPriority(TIM1_UP_TIM10_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(TIM1_UP_TIM10_IRQn);
+  TIM10->CR1 |= TIM_CR1_CEN;
+}
+
+void TIM1_UP_TIM10_IRQHandler(void)
+{
+  if (TIM10->SR & TIM_SR_UIF)
+  {
+    TIM10->SR = 0;
+    isr_flags |= ISR_FLAG_TIM10;
+  }
+}
+
+void handle_timer10(void)
+{
+  uint32_t period = pwm_periods[pwm_speed];
+  uint32_t on_time = period * pwm_duties[pwm_duty] / 100;
+
+  BSP_LED_Toggle(LED4);
+  pwm_led_on = !pwm_led_on;
+
+  // Select the duration of the new LED state.
+  if (pwm_led_on)
+    TIM10->ARR = on_time - 1;
+  else
+    TIM10->ARR = period - on_time - 1;
+
+  TIM10->CNT = 0;
+  TIM10->CR1 |= TIM_CR1_CEN;
+}
+
 // All of this is used to manage commands from serial interface
 static uint8_t line_buffer[LINE_BUFFER_SIZE];
 static uint32_t line_len = 0;
@@ -265,7 +327,16 @@ void handle_new_line()
 {
   if (memcmp(line_ready_buffer, COMMAND_CHANGE_FREQ, sizeof(COMMAND_CHANGE_FREQ)) == 0)
   {
-    // change_freq();
+    pwm_speed++;
+    if (pwm_speed == 3)
+      pwm_speed = 0;
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_CHANGE_DUT, sizeof(COMMAND_CHANGE_DUT)) == 0)
+  {
+    pwm_duty++;
+    if (pwm_duty == 3)
+      pwm_duty = 0;
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
