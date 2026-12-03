@@ -79,6 +79,8 @@ const uint8_t COMMAND_LED_PWM[] = "ledpwm";
 const uint8_t COMMAND_LED_MAN[] = "ledman";
 const uint8_t COMMAND_LED_ON[] = "ledon";
 const uint8_t COMMAND_LED_OFF[] = "ledoff";
+const uint8_t COMMAND_ACC_ON[] = "accon";
+const uint8_t COMMAND_ACC_OFF[] = "accoff";
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
@@ -98,6 +100,11 @@ uint8_t button_measuring = 0;
 uint32_t button_hold_ticks = 0;
 uint32_t button_hold_ms = 0;
 
+// Latest accelerometer readings: X, Y, Z.
+int16_t acceleration[3];
+uint8_t accelerometer_ready = 0;
+uint8_t accelerometer_enabled = 0;
+
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
 
@@ -112,6 +119,8 @@ void handle_new_line();
 void init_pwm(void);
 void handle_timer10(void);
 void handle_button(void);
+void handle_timer11(void);
+void set_accelerometer(uint8_t enabled);
 
 // Commands
 void go_to_stop();
@@ -165,6 +174,8 @@ int main(void)
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
   init_pwm();
+  accelerometer_ready = (BSP_ACCELERO_Init() == ACCELERO_OK);
+  set_accelerometer(1);
 
   /* USER CODE END 2 */
 
@@ -183,6 +194,12 @@ int main(void)
     {
       isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
+    }
+
+    if (isr_flags & ISR_FLAG_TIM11)
+    {
+      isr_flags &= ~ISR_FLAG_TIM11;
+      handle_timer11();
     }
 
     if (isr_flags & ISR_FLAG_BUTTON)
@@ -271,6 +288,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM10)
     isr_flags |= ISR_FLAG_TIM10;
+  else if (htim->Instance == TIM11)
+    isr_flags |= ISR_FLAG_TIM11;
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t pin)
@@ -298,6 +317,49 @@ void handle_timer10(void)
 
   TIM10->CNT = 0;
   TIM10->CR1 |= TIM_CR1_CEN;
+}
+
+void set_accelerometer(uint8_t enabled)
+{
+  HAL_TIM_Base_Stop_IT(&htim11);
+  isr_flags &= ~ISR_FLAG_TIM11;
+  accelerometer_enabled = enabled && accelerometer_ready;
+  HAL_GPIO_WritePin(GPIOD, LED_ACC_X_Pin | LED_ACC_Y_Pin | LED_ACC_Z_Pin, GPIO_PIN_RESET);
+
+  if (accelerometer_enabled)
+  {
+    TIM11->CNT = 0;
+    __HAL_TIM_CLEAR_FLAG(&htim11, TIM_FLAG_UPDATE);
+    HAL_TIM_Base_Start_IT(&htim11);
+  }
+}
+
+void handle_timer11(void)
+{
+  if (!accelerometer_enabled)
+    return;
+
+  BSP_ACCELERO_GetXYZ(acceleration);
+
+  // Compare magnitudes, including negative readings.
+  int32_t x = acceleration[0];
+  int32_t y = acceleration[1];
+  int32_t z = acceleration[2];
+  if (x < 0) x = -x;
+  if (y < 0) y = -y;
+  if (z < 0) z = -z;
+
+  HAL_GPIO_WritePin(GPIOD, LED_ACC_X_Pin | LED_ACC_Y_Pin | LED_ACC_Z_Pin, GPIO_PIN_RESET);
+  if (x == 0 && y == 0 && z == 0)
+    return;
+
+  // Light one LED for the strongest axis. X wins ties, then Y.
+  if (x >= y && x >= z)
+    HAL_GPIO_WritePin(LED_ACC_X_GPIO_Port, LED_ACC_X_Pin, GPIO_PIN_SET);
+  else if (y >= z)
+    HAL_GPIO_WritePin(LED_ACC_Y_GPIO_Port, LED_ACC_Y_Pin, GPIO_PIN_SET);
+  else
+    HAL_GPIO_WritePin(LED_ACC_Z_GPIO_Port, LED_ACC_Z_Pin, GPIO_PIN_SET);
 }
 
 void handle_button(void)
@@ -451,6 +513,22 @@ void handle_new_line()
   {
     if (!pwm_enabled)
       HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_ON, sizeof(COMMAND_ACC_ON)) == 0)
+  {
+    if (accelerometer_ready)
+      set_accelerometer(1);
+    else
+    {
+      static const char message[] = "Accelerometer unavailable\r\n";
+      CDC_Transmit_FS((uint8_t *)message, sizeof(message) - 1);
+    }
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_OFF, sizeof(COMMAND_ACC_OFF)) == 0)
+  {
+    set_accelerometer(0);
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
