@@ -29,6 +29,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "usbd_cdc_if.h"
+#include "usbd_core.h"
 #include "cs43l22.h"
 #include "math.h"
 
@@ -80,6 +81,7 @@ const uint8_t COMMAND_ACC_ON[] = "accon";
 const uint8_t COMMAND_ACC_OFF[] = "accoff";
 const uint8_t COMMAND_MUTE[] = "mute";
 const uint8_t COMMAND_UNMUTE[] = "unmute";
+const uint8_t COMMAND_STANDBY[] = "standby";
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
@@ -127,7 +129,10 @@ void handle_timer11(void);
 void set_accelerometer(uint8_t enabled);
 
 // Commands
-void go_to_stop();
+void go_to_stop(void);
+void go_to_standby(void);
+void prepare_low_power(void);
+extern USBD_HandleTypeDef hUsbDeviceFS;
 
 // Helper functions
 void init_codec_and_play(void);
@@ -189,35 +194,32 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // We check if that there are NO interrupts pending before going into sleep
+    // A pending interrupt wakes WFI, even while callbacks are held off.
+    __disable_irq();
     if (isr_flags == 0)
-    {
-      // Go to sleep, waiting for interrupt (WFI).
-      HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON,PWR_SLEEPENTRY_WFI);
-    }
+      HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+    uint8_t pending_flags = isr_flags;
+    isr_flags = 0;
+    __enable_irq();
 
-    if (isr_flags & ISR_FLAG_TIM10)
+    if (pending_flags & ISR_FLAG_TIM10)
     {
-      isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
     }
 
-    if (isr_flags & ISR_FLAG_TIM11)
+    if (pending_flags & ISR_FLAG_TIM11)
     {
-      isr_flags &= ~ISR_FLAG_TIM11;
       handle_timer11();
     }
 
-    if (isr_flags & ISR_FLAG_BUTTON)
+    if (pending_flags & ISR_FLAG_BUTTON)
     {
-      isr_flags &= ~ISR_FLAG_BUTTON;
       handle_button();
     }
 
     // Handle a complete USB command.
-    if (isr_flags & ISR_FLAG_RX)
+    if (pending_flags & ISR_FLAG_RX)
     {
-      isr_flags &= ~ISR_FLAG_RX;
       handle_new_line();
     }
     /* USER CODE END WHILE */
@@ -558,6 +560,11 @@ void handle_new_line()
     }
   }
 
+  else if (memcmp(line_ready_buffer, COMMAND_STANDBY, sizeof(COMMAND_STANDBY)) == 0)
+  {
+    go_to_standby();
+  }
+
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
   {
     go_to_stop();
@@ -608,36 +615,84 @@ void update_audio(void)
     audio_status = cs43l22_play(buffer_audio, 2 * audio_sample_count);
 }
 
-/**
-* @brief Go to stop mode
-* @retval None
-*/
-void go_to_stop()
+// Turn off active peripherals before entering deep sleep.
+void prepare_low_power(void)
 {
-  // TODO: Make sure all user LEDS are off
-  // To avoid noise during stop mode
-  cs43l22_stop();
+  HAL_TIM_Base_Stop_IT(&htim10);
+  HAL_TIM_Base_Stop(&htim2);
+  set_accelerometer(0);
+  pwm_manual_waiting = 0;
+  button_measuring = 0;
 
-  // Required otherwise the audio wont work after wakeup
+  if (audio_ready)
+    audio_status = cs43l22_stop();
+  HAL_I2S_DMAStop(&hi2s3);
   HAL_I2S_DeInit(&hi2s3);
+  audio_ready = 0;
+  HAL_GPIO_WritePin(Audio_RST_GPIO_Port, Audio_RST_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOD, LED_BLINK_Pin | LED_ACC_X_Pin | LED_ACC_Y_Pin | LED_ACC_Z_Pin,
+                    GPIO_PIN_RESET);
 
-  // We disable the systick interrupt before going to stop (1ms tick)
-  // Otherwise we would be woken up every 1ms
+  // Disconnect USB; its clocks will stop too.
+  USBD_DeInit(&hUsbDeviceFS);
+  line_len = 0;
+  HAL_Delay(20);
+
+  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
+  __HAL_TIM_CLEAR_FLAG(&htim11, TIM_FLAG_UPDATE);
+  HAL_NVIC_ClearPendingIRQ(TIM1_UP_TIM10_IRQn);
+  HAL_NVIC_ClearPendingIRQ(TIM1_TRG_COM_TIM11_IRQn);
+  HAL_NVIC_ClearPendingIRQ(DMA1_Stream5_IRQn);
+  HAL_NVIC_ClearPendingIRQ(SPI3_IRQn);
+  HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
   HAL_SuspendTick();
+}
 
-  HAL_PWR_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+void go_to_stop(void)
+{
+  uint8_t restore_accelerometer = accelerometer_enabled;
+  GPIO_PinState restore_led = HAL_GPIO_ReadPin(LED_BLINK_GPIO_Port, LED_BLINK_Pin);
+  prepare_low_power();
 
-  // We need to reconfigure the system clock after waking up.
-  // After exiting from stop mode, the system clock is reset to the default
-  // which is not the same we configure in cubeMx, so we do it as done
-  // during the init, by calling SystemClock_Config().
-  SystemClock_Config();
+  // Clear old events, then wait for a fresh button edge.
+  __disable_irq();
+  isr_flags = 0;
+  __HAL_GPIO_EXTI_CLEAR_IT(USER_BUTTON_Pin);
+  HAL_NVIC_ClearPendingIRQ(EXTI0_IRQn);
+  SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+  HAL_PWR_EnterSTOPMode(PWR_LOWPOWERREGULATOR_ON, PWR_STOPENTRY_WFI);
+  __enable_irq();
+
   HAL_ResumeTick();
-
-  // Required otherwise the audio wont work after wakeup
+  SystemClock_Config();
   MX_I2S3_Init();
-
   init_codec_and_play();
+
+  // Consume the wake-up press before restoring normal operation.
+  isr_flags &= ~ISR_FLAG_BUTTON;
+  button_last_edge_ms = HAL_GetTick();
+  if (pwm_enabled)
+    init_pwm();
+  else
+    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, restore_led);
+  set_accelerometer(restore_accelerometer);
+  MX_USB_DEVICE_Init();
+}
+
+void go_to_standby(void)
+{
+  prepare_low_power();
+  __disable_irq();
+  HAL_NVIC_DisableIRQ(EXTI0_IRQn);
+  HAL_PWR_DisableWakeUpPin(PWR_WAKEUP_PIN1); // Reset restarts the board.
+  __HAL_GPIO_EXTI_CLEAR_IT(USER_BUTTON_Pin);
+  HAL_NVIC_ClearPendingIRQ(EXTI0_IRQn);
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+  SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+  HAL_PWR_EnterSTANDBYMode();
+
+  while (1)
+    __WFI();
 }
 
 /* USER CODE END 4 */
