@@ -45,12 +45,9 @@
 /* USER CODE BEGIN PD */
 #define LINE_BUFFER_SIZE 256
 
-// macros to define the sine signal
-#define FAST_SIN_FREQ 1000
-#define SLOW_SIN_FREQ 500
-
+// Space for one stereo sine cycle.
 #define SAMPLING_RATE 48000
-#define AUDIO_BUFFER_LENGTH SAMPLING_RATE / SLOW_SIN_FREQ
+#define AUDIO_BUFFER_LENGTH 480
 
 /* USER CODE END PD */
 
@@ -81,6 +78,8 @@ const uint8_t COMMAND_LED_ON[] = "ledon";
 const uint8_t COMMAND_LED_OFF[] = "ledoff";
 const uint8_t COMMAND_ACC_ON[] = "accon";
 const uint8_t COMMAND_ACC_OFF[] = "accoff";
+const uint8_t COMMAND_MUTE[] = "mute";
+const uint8_t COMMAND_UNMUTE[] = "unmute";
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
@@ -107,6 +106,11 @@ uint8_t accelerometer_enabled = 0;
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+uint32_t audio_sample_count = 0;
+float audio_frequency = 0;
+uint8_t audio_muted = 0;
+uint8_t audio_ready = 0;
+int audio_status = HAL_OK; // Latest codec or DMA result.
 
 /* USER CODE END PV */
 
@@ -126,7 +130,8 @@ void set_accelerometer(uint8_t enabled);
 void go_to_stop();
 
 // Helper functions
-void init_codec_and_play();
+void init_codec_and_play(void);
+void update_audio(void);
 
 /* USER CODE END PFP */
 
@@ -173,6 +178,7 @@ int main(void)
   MX_TIM10_Init();
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
+  init_codec_and_play();
   init_pwm();
   accelerometer_ready = (BSP_ACCELERO_Init() == ACCELERO_OK);
   set_accelerometer(1);
@@ -405,6 +411,7 @@ void handle_button(void)
     }
 
     pwm_period = button_hold_ticks;
+    update_audio();
     pwm_manual_waiting = 0;
     if (pwm_enabled)
       init_pwm();
@@ -469,6 +476,7 @@ void handle_new_line()
     if (pwm_speed == 3)
       pwm_speed = 0;
     pwm_period = pwm_periods[pwm_speed];
+    update_audio();
   }
 
   else if (memcmp(line_ready_buffer, COMMAND_CHANGE_DUT, sizeof(COMMAND_CHANGE_DUT)) == 0)
@@ -531,6 +539,25 @@ void handle_new_line()
     set_accelerometer(0);
   }
 
+  else if (memcmp(line_ready_buffer, COMMAND_MUTE, sizeof(COMMAND_MUTE)) == 0)
+  {
+    audio_muted = 1;
+    if (audio_ready)
+      audio_status = cs43l22_mute();
+  }
+
+  else if (memcmp(line_ready_buffer, COMMAND_UNMUTE, sizeof(COMMAND_UNMUTE)) == 0)
+  {
+    audio_muted = 0;
+    if (audio_ready)
+    {
+      // A frequency change while muted may have stopped DMA.
+      audio_status = cs43l22_play(buffer_audio, 2 * audio_sample_count);
+      if (audio_status == HAL_OK)
+        audio_status = cs43l22_unmute();
+    }
+  }
+
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
   {
     go_to_stop();
@@ -543,16 +570,42 @@ void handle_new_line()
   }
 }
 
-void init_codec_and_play()
+void init_codec_and_play(void)
 {
-  cs43l22_init();
-  // sine signal
-  for(int i = 0; i < AUDIO_BUFFER_LENGTH;i++)
+  audio_status = cs43l22_init();
+  audio_ready = (audio_status == HAL_OK);
+  update_audio();
+}
+
+void update_audio(void)
+{
+  if (!audio_ready || pwm_period == 0)
+    return;
+
+  // Stop DMA before changing the samples it reads.
+  audio_status = cs43l22_stop();
+  if (audio_status != HAL_OK)
+    return;
+
+  // PWM ticks are 0.1 ms. Scale PWM frequency by 1000.
+  audio_frequency = 10000000.0f / pwm_period;
+  audio_sample_count = (uint32_t)(SAMPLING_RATE / audio_frequency + 0.5f);
+  if (audio_sample_count < 4)
+    audio_sample_count = 4; // Limit the tone to 12 kHz.
+  if (audio_sample_count > AUDIO_BUFFER_LENGTH)
+    audio_sample_count = AUDIO_BUFFER_LENGTH;
+  audio_frequency = (float)SAMPLING_RATE / audio_sample_count;
+
+  // Both channels play the same complete sine cycle.
+  for (uint32_t i = 0; i < audio_sample_count; i++)
   {
-    buffer_audio[2 * i] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
-    buffer_audio[2 * i + 1] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
+    int16_t sample = 10000 * sinf(2 * 3.14159265f * i / audio_sample_count);
+    buffer_audio[2 * i] = sample;
+    buffer_audio[2 * i + 1] = sample;
   }
-  cs43l22_play(buffer_audio, 2 * AUDIO_BUFFER_LENGTH);
+
+  if (!audio_muted)
+    audio_status = cs43l22_play(buffer_audio, 2 * audio_sample_count);
 }
 
 /**
