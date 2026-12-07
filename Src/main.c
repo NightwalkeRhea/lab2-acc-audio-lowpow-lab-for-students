@@ -73,46 +73,49 @@ volatile uint8_t isr_flags = 0;
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
 const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
 const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set period with the button
-const uint8_t COMMAND_LED_PWM[] = "ledpwm";
-const uint8_t COMMAND_LED_MAN[] = "ledman";
-const uint8_t COMMAND_LED_ON[] = "ledon";
-const uint8_t COMMAND_LED_OFF[] = "ledoff";
+const uint8_t COMMAND_LED_PWM[] = "ledpwm"; // Control the LED with PWM
+const uint8_t COMMAND_LED_MAN[] = "ledman"; // Control the LED manually
+const uint8_t COMMAND_LED_ON[] = "ledon";   // Turn the LED ON in manual mode
+const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED OFF in manual mode
+//turn the accelerometer on and off
 const uint8_t COMMAND_ACC_ON[] = "accon";
 const uint8_t COMMAND_ACC_OFF[] = "accoff";
+// mute and unmute the audio
 const uint8_t COMMAND_MUTE[] = "mute";
 const uint8_t COMMAND_UNMUTE[] = "unmute";
+// low power states
 const uint8_t COMMAND_STANDBY[] = "standby";
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
 
-// PWM periods in 0.1 ms ticks: slow, medium, fast.
+// PWM periods in 0.1 ms ticks: slow(2s), medium(1s), fast(0.5s)
 const uint32_t pwm_periods[] = {20000, 10000, 5000};
-const uint8_t pwm_duties[] = {25, 50, 75};
-uint8_t pwm_speed = 1;
-uint8_t pwm_duty = 1;
-uint8_t pwm_led_on = 1;
-uint8_t pwm_enabled = 1; // 0 selects manual LED control.
-uint32_t button_last_edge_ms = 0;
-uint32_t pwm_period = 10000;
-uint8_t pwm_manual_waiting = 0;
-uint8_t button_measuring = 0;
-uint32_t button_hold_ticks = 0;
-uint32_t button_hold_ms = 0;
+const uint8_t pwm_duties[] = {25, 50, 75};  // Available duty cycles (%)
+uint8_t pwm_speed = 1;    // Set the signal speed (Start with the medium)
+uint8_t pwm_duty = 1;     // Set the signal duty (Start at 50%)
+uint8_t pwm_led_on = 1;   // Track the LED's current PWM state
+uint8_t pwm_enabled = 1; // 0 = manual LED control, 1 = PWM mode
+uint32_t button_last_edge_ms = 0; // Last edge time used for debouncing
+uint32_t pwm_period = 10000;      // Current PWM period. initially 1 s
+uint8_t pwm_manual_waiting = 0;   // 1 = Waiting for a hold to set the period
+uint8_t button_measuring = 0;     // 1 = Currently measuring a button hold
+uint32_t button_hold_ticks = 0;   //hold duration in timer ticks
+uint32_t button_hold_ms = 0;  // hold duration in ms
 
 // Latest accelerometer readings: X, Y, Z.
 int16_t acceleration[3];
-uint8_t accelerometer_ready = 0;
-uint8_t accelerometer_enabled = 0;
+uint8_t accelerometer_ready = 0;    // 1 =initialization succeeded(BSP_ACCELERO_Init)
+uint8_t accelerometer_enabled = 0;  // 1 =periodic readings enabled(set_accelerometer(1), or accon & ready==1)
 
-// Audio buffer
+// Audio buffer (sampling is interleaved: left, right, left, right, ...)
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
-uint32_t audio_sample_count = 0;
-float audio_frequency = 0;
-uint8_t audio_muted = 0;
-uint8_t audio_ready = 0;
-int audio_status = HAL_OK; // Latest codec or DMA result.
+uint32_t audio_sample_count = 0;  // Samples per channel used for one sine cycle
+float audio_frequency = 0;    // Actual generated tone frequency in Hz
+uint8_t audio_muted = 0;      // 1 = muted, 0 = sound enabled
+uint8_t audio_ready = 0;    // 1 if codec initialization succeeded
+int audio_status = HAL_OK; // Latest codec or DMA result
 
 /* USER CODE END PV */
 
@@ -120,23 +123,23 @@ int audio_status = HAL_OK; // Latest codec or DMA result.
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 
-// Interrupt handlers
-void handle_new_line();
-void init_pwm(void);
-void handle_timer10(void);
-void handle_button(void);
-void handle_timer11(void);
-void set_accelerometer(uint8_t enabled);
+// Handle commands and periph events
+void handle_new_line();   //interpret a usb command
+void init_pwm(void);      //start a fresh pwm cycle
+void handle_timer10(void);  //toggle LED & schedule its next edge
+void handle_button(void); //handle manual toggling, or measure a hold
+void handle_timer11(void);  //read acceleration, update axis LEDs
+void set_accelerometer(uint8_t enabled); //enable or disable periodic readings
 
 // Commands
-void go_to_stop(void);
-void go_to_standby(void);
-void prepare_low_power(void);
-extern USBD_HandleTypeDef hUsbDeviceFS;
+void go_to_stop(void);    //enter stop and restore operation after waking
+void go_to_standby(void); //enter standby, reset will start the application
+void prepare_low_power(void); //shutdown everything before stop or standby
+extern USBD_HandleTypeDef hUsbDeviceFS; //declare the usb handle defined in usb_device.c
 
 // Helper functions
-void init_codec_and_play(void);
-void update_audio(void);
+void init_codec_and_play(void); //initialize the codec and start the tone
+void update_audio(void);    //rebuild the tone to match pwm freq
 
 /* USER CODE END PFP */
 
@@ -194,14 +197,15 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // A pending interrupt wakes WFI, even while callbacks are held off.
+    // A pending interrupt wakes WFI, even while callbacks are held off
     __disable_irq();
     if (isr_flags == 0)
       HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+    //after waking, copy the recorded events into pending_flags, clear isr_flags and re-enable interrupts
     uint8_t pending_flags = isr_flags;
     isr_flags = 0;
     __enable_irq();
-
+    // inside main, handle events in case they have pending interrupts: Timer10, Timer11, button, command
     if (pending_flags & ISR_FLAG_TIM10)
     {
       handle_timer10();
@@ -276,6 +280,10 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 
+/**
+  * @brief Start a fresh PWM cycle. Turn the LED ON and start TIM10 for the PWM ON duration.
+  * @retval None
+  */
 void init_pwm(void)
 {
   pwm_enabled = 1;
@@ -284,7 +292,7 @@ void init_pwm(void)
   HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
   pwm_led_on = 1;
 
-  // CubeMX configures the clock and prescaler.
+  // CubeMX configures the clock and prescaler. We put the ARR to the calculated value based on how long it should stay on.
   TIM10->ARR = pwm_period * pwm_duties[pwm_duty] / 100 - 1;
   TIM10->CNT = 0;
   TIM10->CR1 |= TIM_CR1_OPM; // Stop at each edge.
@@ -292,6 +300,11 @@ void init_pwm(void)
   HAL_TIM_Base_Start_IT(&htim10);
 }
 
+/**
+  * @brief Record a timer event for the main loop.
+  * @param htim Timer handle.
+  * @retval None
+  */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM10)
@@ -300,12 +313,21 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     isr_flags |= ISR_FLAG_TIM11;
 }
 
+/**
+  * @brief Record a button event for the main loop.
+  * @param pin GPIO pin that triggered the interrupt.
+  * @retval None
+  */
 void HAL_GPIO_EXTI_Callback(uint16_t pin)
 {
   if (pin == USER_BUTTON_Pin)
     isr_flags |= ISR_FLAG_BUTTON;
 }
 
+/**
+  * @brief Toggle the PWM LED and schedule its next edge.
+  * @retval None
+  */
 void handle_timer10(void)
 {
   if (!pwm_enabled)
@@ -327,6 +349,11 @@ void handle_timer10(void)
   TIM10->CR1 |= TIM_CR1_CEN;
 }
 
+/**
+  * @brief Enable or disable periodic acceleration readings.
+  * @param enabled 1 to enable readings, 0 to disable them.
+  * @retval None
+  */
 void set_accelerometer(uint8_t enabled)
 {
   HAL_TIM_Base_Stop_IT(&htim11);
@@ -342,6 +369,10 @@ void set_accelerometer(uint8_t enabled)
   }
 }
 
+/**
+  * @brief Read acceleration and light the strongest axis LED.
+  * @retval None
+  */
 void handle_timer11(void)
 {
   if (!accelerometer_enabled)
@@ -370,6 +401,10 @@ void handle_timer11(void)
     HAL_GPIO_WritePin(LED_ACC_Z_GPIO_Port, LED_ACC_Z_Pin, GPIO_PIN_SET);
 }
 
+/**
+  * @brief Toggle the manual LED or measure a button hold.
+  * @retval None
+  */
 void handle_button(void)
 {
   if (!pwm_manual_waiting)
@@ -423,6 +458,12 @@ void handle_button(void)
 // All of this is used to manage commands from serial interface
 static uint8_t line_buffer[LINE_BUFFER_SIZE];
 static uint32_t line_len = 0;
+/**
+  * @brief Collect USB bytes and flag complete commands.
+  * @param buf Received bytes.
+  * @param len Number of received bytes.
+  * @retval None
+  */
 void CDC_ReceiveCallBack(uint8_t *buf, uint32_t len)
 {
   // Prevent overflow, does not handle the command
@@ -467,9 +508,9 @@ void CDC_ReceiveCallBack(uint8_t *buf, uint32_t len)
 }
 
 /**
-* @brief  Handle possible new command
-* @retval None
-*/
+  * @brief Execute the received command.
+  * @retval None
+  */
 void handle_new_line()
 {
   if (memcmp(line_ready_buffer, COMMAND_CHANGE_FREQ, sizeof(COMMAND_CHANGE_FREQ)) == 0)
@@ -577,6 +618,7 @@ void handle_new_line()
   }
 }
 
+// Initialize the codec, check if it succeeds and call update_audio
 void init_codec_and_play(void)
 {
   audio_status = cs43l22_init();
@@ -584,6 +626,7 @@ void init_codec_and_play(void)
   update_audio();
 }
 
+// generates a tone who's frequency follows the PWM frequency * 1000, so changing the pwm freq also changes the sound
 void update_audio(void)
 {
   if (!audio_ready || pwm_period == 0)
